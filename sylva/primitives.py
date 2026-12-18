@@ -6,12 +6,15 @@ Sylva Primitives: The three foundational operations.
 """
 
 import hashlib
+import logging
 import time
 from typing import Any
 
 from sylva.core import SylvaStore, get_connection
 from sylva.relations import relation_recall
 from sylva.search import find_similar_pairs, hybrid_search, semantic_available
+
+logger = logging.getLogger(__name__)
 
 
 class SylvaKernel:
@@ -81,7 +84,7 @@ class SylvaKernel:
                 try:
                     self.store.record_mental_hit(ms["id"])
                 except Exception:
-                    pass
+                    logger.debug("record_mental_hit failed", exc_info=True)
 
         cp_context = None
         if session_id:
@@ -108,7 +111,7 @@ class SylvaKernel:
                                 "UPDATE rings SET recall_count=COALESCE(recall_count,0)+1,"
                                 "last_recalled_at=? WHERE id=?", (_t.time(), m["id"]))
                 except Exception:
-                    pass
+                    logger.debug("recall_count update failed", exc_info=True)
 
         rel_lines: list[str] = []
         if query and query.strip():

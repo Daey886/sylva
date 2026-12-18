@@ -5,7 +5,6 @@ import hashlib
 import json
 import sqlite3
 import time
-from pathlib import Path
 from typing import Any
 
 from sylva.core import SylvaStore, get_connection

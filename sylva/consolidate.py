@@ -5,9 +5,7 @@
 為空操作，不阻塞核心記憶閉環。
 """
 
-import hashlib
 import json
-from typing import Any
 
 from sylva.core import SylvaStore
 from sylva.governance import audit, enqueue_review, job_finish, job_start

@@ -10,8 +10,8 @@ import os
 import sqlite3
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
 from pathlib import Path
+from urllib.parse import urlparse
 
 logger = logging.getLogger("sylva.llm")
 

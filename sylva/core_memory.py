@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import time
 from pathlib import Path
 
@@ -93,7 +92,7 @@ def _parse(raw: str) -> dict:
         cleaned = parts[1].lstrip("json").strip() if len(parts) >= 2 else cleaned
     data = json.loads(cleaned)
     if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
-        raise ValueError("结构不合法")
+        raise TypeError("结构不合法")
     return data
 
 
