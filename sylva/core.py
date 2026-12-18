@@ -116,7 +116,49 @@ def init_database(db_path: Path | None = None) -> Path:
         _migrate_consolidated(conn)
         _migrate_relations_temporal(conn)
         _migrate_mental_models(conn)
+        _migrate_v2(conn)
+    try:
+        target.chmod(0o600)
+        target.parent.chmod(0o700)
+    except OSError:
+        pass
     return target
+
+
+def _add_col(conn, table, col, ddl):
+    cols=[r["name"] for r in conn.execute(f"PRAGMA table_info({table});")]
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl};")
+
+
+def _migrate_v2(conn):
+    """2026-12 治理迁移：状态/来源/召回统计/审核/任务/审计，增量加列不重建。"""
+    for col,ddl in [
+        ("status","TEXT DEFAULT 'active'"),("source_type","TEXT DEFAULT 'legacy'"),
+        ("source_session_id","TEXT"),("source_message_id","TEXT"),
+        ("confidence","REAL"),("updated_at","REAL"),("last_recalled_at","REAL"),
+        ("recall_count","INTEGER DEFAULT 0"),("supersedes_id","INTEGER"),
+        ("deleted_at","REAL"),("reviewed_at","REAL")]:
+        _add_col(conn,"rings",col,ddl)
+    conn.execute("UPDATE rings SET status=CASE WHEN consolidated=1 THEN 'archived' ELSE 'active' END WHERE status IS NULL;")
+    conn.execute("UPDATE rings SET updated_at=created_at WHERE updated_at IS NULL;")
+    _add_col(conn,"entity_relations","source_ring_id","INTEGER")
+    conn.executescript("""
+    CREATE INDEX IF NOT EXISTS idx_rings_status ON rings(status);
+    CREATE INDEX IF NOT EXISTS idx_rings_type_status ON rings(ring_type,status);
+    CREATE TABLE IF NOT EXISTS review_queue(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL,
+      payload_hash TEXT UNIQUE, status TEXT NOT NULL DEFAULT 'pending', source TEXT,
+      created_at REAL NOT NULL, reviewed_at REAL, result_ref TEXT);
+    CREATE TABLE IF NOT EXISTS audit_events(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, entity_type TEXT,
+      entity_id TEXT, detail TEXT, created_at REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS jobs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, status TEXT NOT NULL,
+      detail TEXT, started_at REAL NOT NULL, finished_at REAL);
+    CREATE INDEX IF NOT EXISTS idx_review_status ON review_queue(status,created_at);
+    CREATE INDEX IF NOT EXISTS idx_jobs_kind ON jobs(kind,started_at);
+    """)
 
 
 def _migrate_fts(conn: sqlite3.Connection) -> None:
@@ -315,7 +357,7 @@ class SylvaStore:
             SELECT r.id, r.ring_type, r.content, r.importance, r.created_at, bm25(rings_fts) as rank
             FROM rings_fts f
             JOIN rings r ON f.rowid = r.id
-            WHERE rings_fts MATCH ? AND r.consolidated = 0
+            WHERE rings_fts MATCH ? AND r.consolidated = 0 AND COALESCE(r.status,'active')='active'
             ORDER BY rank
             LIMIT ?;
             """
@@ -334,7 +376,7 @@ class SylvaStore:
                 SELECT r.id, r.ring_type, r.content, r.importance, r.created_at, bm25(rings_fts) as rank
                 FROM rings_fts f
                 JOIN rings r ON f.rowid = r.id
-                WHERE rings_fts MATCH ? AND r.consolidated = 0
+                WHERE rings_fts MATCH ? AND r.consolidated = 0 AND COALESCE(r.status,'active')='active'
                 ORDER BY rank
                 LIMIT ?;
                 """
@@ -357,7 +399,7 @@ class SylvaStore:
                 sql_like = f"""
                 SELECT id, ring_type, content, importance, created_at, 0.0 as rank
                 FROM rings
-                WHERE ({where_like}) AND consolidated = 0
+                WHERE ({where_like}) AND consolidated = 0 AND COALESCE(status,'active')='active'
                 ORDER BY created_at DESC
                 LIMIT ?;
                 """
@@ -393,7 +435,7 @@ class SylvaStore:
         with get_connection(self.db_path) as conn:
             cur = conn.execute(
                 "SELECT id, ring_type, content, importance, created_at, embedding "
-                "FROM rings WHERE embedding IS NOT NULL AND consolidated = 0;"
+                "FROM rings WHERE embedding IS NOT NULL AND consolidated = 0 AND COALESCE(status,'active')='active';"
             )
             return [dict(row) for row in cur.fetchall()]
 
@@ -415,6 +457,7 @@ class SylvaStore:
         predicate: str,
         object_: str,
         confidence: float = 1.0,
+        source_ring_id: int | None = None,
     ) -> bool:
         """寫入實體關係三元組。同三元組冪等去重（返回 True 寫入，False 已存在）。
 
@@ -437,9 +480,9 @@ class SylvaStore:
                 )
             conn.execute(
                 "INSERT INTO entity_relations "
-                "(subject, predicate, object, confidence, created_at, valid_at) "
-                "VALUES (?, ?, ?, ?, ?, ?);",
-                (subject, predicate, object_, confidence, now, now),
+                "(subject, predicate, object, confidence, created_at, valid_at, source_ring_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?);",
+                (subject, predicate, object_, confidence, now, now, source_ring_id),
             )
             return True
 

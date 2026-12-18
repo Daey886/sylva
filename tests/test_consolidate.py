@@ -47,7 +47,7 @@ def test_mark_consolidated(store):
 def test_sleep_consolidate_no_llm_returns_zero(store):
     _add_interaction(store, "碎片A")
     result = sleep_consolidate(store)
-    assert result == {"fragments": 0, "sublimated": 0, "consolidated": 0}
+    assert result["status"] == "failed" and result["consolidated"] == 0
 
 
 def test_sleep_consolidate_with_llm(store, monkeypatch):
@@ -60,13 +60,18 @@ def test_sleep_consolidate_with_llm(store, monkeypatch):
 
     monkeypatch.setattr(
         mod,
-        "complete",
-        lambda messages, **kw: '[{"content": "用戶常去蘇二娃用餐"}]',
+        "complete_with_status",
+        lambda messages, **kw: ('[{"content": "用戶常去蘇二娃用餐"}]', ""),
     )
 
     result = sleep_consolidate(store)
+    assert result["status"] == "ok"
     assert result["fragments"] == 2
-    assert result["sublimated"] == 1
-    assert result["consolidated"] == 2
+    assert result["queued"] == 1
+    assert result["consolidated"] == 0  # 先审核，不直接归档/生效
+    from sylva.governance import list_review, resolve_review
+    items = list_review(store)
+    assert len(items) == 1
+    assert resolve_review(store, items[0]["id"], True)["ok"]
     facts = [r for r in store.list_rings() if r["ring_type"] == "fact"]
     assert any("蘇二娃" in r["content"] for r in facts)

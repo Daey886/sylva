@@ -45,8 +45,8 @@ def test_kernel_inject_truncation():
         store.set_core("huge_text", "A" * 500)
         result = kernel.inject(max_chars=100)
 
-        assert result["char_count"] <= 150
-        assert "...[Truncated by Sylva]" in result["context"]
+        assert result["char_count"] <= 100
+        assert result["truncated"] is True
 
 
 def test_kernel_ingest_and_consolidation():

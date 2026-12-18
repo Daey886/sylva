@@ -12,3 +12,6 @@ build/
 *.db
 *.db-wal
 *.db-shm
+
+.env
+design-demos/

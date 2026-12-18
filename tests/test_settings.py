@@ -6,7 +6,7 @@ from starlette.testclient import TestClient
 
 from sylva.api import create_app
 from sylva.core import SylvaStore
-from sylva.llm import SYLVA_PERSONA, _config, llm_available
+from sylva.llm import SYLVA_PERSONA, _config, _parse_responses_sse, llm_available
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def test_settings_get_set(store):
 def test_llm_config_from_settings(store):
     store.set_setting("llm_api_key", "sk-test-12345678")
     store.set_setting("llm_model", "m-test")
-    _base, key, model = _config()
+    _base, key, model, _mode = _config()
     assert key == "sk-test-12345678"
     assert model == "m-test"
     assert llm_available() is True
@@ -63,9 +63,21 @@ def test_settings_api_masks_key(tmp_path, monkeypatch):
         headers=headers,
     )
     assert r.status_code == 200
-    assert r.json()["llm_available"] is True
+    assert r.json()["llm_configured"] is True
 
     d = client.get("/settings", headers=headers).json()
     assert d["has_key"] is True
     assert d["api_key_masked"].startswith("sk-2")
     assert "sk-2010abcd" not in d["api_key_masked"]  # 不泄露完整 key
+
+
+def test_parse_responses_sse():
+    import json as _json
+    ev = lambda d: "data: " + _json.dumps({"type": "response.output_text.delta", "delta": d})
+    raw = ev('{"ok"') + "\n" + ev(":true}") + "\ndata: [DONE]\n"
+    text, err = _parse_responses_sse(raw)
+    assert err == ""
+    assert text == '{"ok":true}'
+    bad = "data: " + _json.dumps({"type": "error", "error": {"message": "boom"}})
+    text, err = _parse_responses_sse(bad)
+    assert text == "" and "boom" in err

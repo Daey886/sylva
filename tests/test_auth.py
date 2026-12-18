@@ -41,11 +41,11 @@ def test_accepts_bearer_token(monkeypatch):
     assert "rings" in r.json()
 
 
-def test_accepts_query_key(monkeypatch):
+def test_rejects_query_key(monkeypatch):
     monkeypatch.setenv("SYLVA_AUTH_TOKEN", "tok123")
     client = TestClient(create_app())
     r = client.get("/stats?key=tok123")
-    assert r.status_code == 200
+    assert r.status_code == 401
 
 
 def test_accepts_x_api_key(monkeypatch):

@@ -129,11 +129,11 @@ def test_reflect_fallback_safe_pending(store):
         active_models = store.list_mental_models(only_active=True)
         assert not any("用户批评了某种不规范行为" in m["principle"] for m in active_models)
 
-        # 检查是否以非激活状态完整落盘留档
-        all_models = store.list_mental_models(only_active=False)
-        pending = [m for m in all_models if "用户批评了某种不规范行为" in m["principle"]]
+        # 自动沉淀进待审核队列，不直接落为心智条目
+        from sylva.governance import list_review
+        pending = list_review(store)
         assert len(pending) == 1
-        assert pending[0]["is_active"] == 0
+        assert "用户批评了某种不规范行为" in pending[0]["payload"]["principle"]
 
 
 def test_dashboard_no_hardcoded_probe_meta(tmp_path):
@@ -145,6 +145,4 @@ def test_dashboard_no_hardcoded_probe_meta(tmp_path):
     html = r.text
     # 不应出现报告指出的假数据硬编码
     assert "RAM: 31.4MB · EVAL: 2.8ms" not in html
-    assert "probe-meta" in html
-    assert "RAM:" in html
-    assert "EVAL:" in html
+    assert "RAM: 31.4MB" not in html

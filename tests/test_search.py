@@ -103,3 +103,59 @@ def test_find_similar_pairs():
 def test_find_similar_pairs_trivial():
     assert search.find_similar_pairs([]) == []
     assert search.find_similar_pairs([{"id": 1, "embedding": b""}]) == []
+
+
+def _weak_match_store(db_path: Path) -> SylvaStore:
+    store = SylvaStore(db_path)
+    for content, ring_type in [
+        # 含 ert/tyu 等 trigram 碎片，但与乱码 query 无词面证据
+        ("server report: quarterly output is ready", "fact"),
+        # 含通用词“不存在”，但与弱 query 无有意义命中
+        ("这个功能不存在于旧版本中，需要重新确认", "interaction"),
+        ("Hermes 与 Sylva 共同维护长期记忆，睡眠整理后进入待审核", "fact"),
+        ("数据库方案采用 SQLite WAL 与全文索引", "decision"),
+    ]:
+        h = hashlib.sha256(content.encode()).hexdigest()
+        store.add_ring(ring_type, content, h)
+    return store
+
+
+def test_hybrid_rejects_gibberish_and_generic_weak_matches(monkeypatch):
+    monkeypatch.setattr(search, "semantic_available", lambda: False)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = _weak_match_store(Path(tmpdir) / "s.db")
+        assert search.hybrid_search(store, "qwertyuiopasdfghjkl", limit=5) == []
+        assert search.hybrid_search(
+            store, "zxqv不存在的火星香蕉量子词", limit=5) == []
+        assert search.hybrid_search(store, "火星香蕉量子", limit=5) == []
+
+
+def test_hybrid_keeps_relevant_and_single_term_queries(monkeypatch):
+    monkeypatch.setattr(search, "semantic_available", lambda: False)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = _weak_match_store(Path(tmpdir) / "s.db")
+        results = search.hybrid_search(store, "Hermes Sylva 长期记忆", limit=5)
+        assert results and "Hermes" in results[0]["content"]
+        assert results[0]["score"] > 0.55
+        # 单词 query 精确命中仍可召回（用户明确在查）
+        assert search.hybrid_search(store, "不存在", limit=5)
+        # 长句中的 >=4 字关键词组子串命中
+        results = search.hybrid_search(store, "帮我回忆一下数据库方案", limit=5)
+        assert any("数据库方案" in r["content"] for r in results)
+
+
+def test_hybrid_semantic_soft_zone_needs_lexical_evidence(monkeypatch):
+    monkeypatch.setattr(search, "semantic_available", lambda: True)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = _weak_match_store(Path(tmpdir) / "s.db")
+        rings = store.list_rings()
+        for ring in rings:
+            store.set_embedding(ring["id"], search.pack([1.0, 0.0]))
+        # 语义相似度约 0.52（软区间）：乱码无词面证据，应拒绝
+        monkeypatch.setattr(
+            search, "encode", lambda texts: [[0.52, 0.854] for _ in texts])
+        assert search.hybrid_search(store, "qwertyuiopasdfghjkl", limit=5) == []
+        # 语义相似度约 0.62（过阈值）：纯语义改写可接受
+        monkeypatch.setattr(
+            search, "encode", lambda texts: [[0.62, 0.785] for _ in texts])
+        assert search.hybrid_search(store, "火星香蕉量子", limit=5)

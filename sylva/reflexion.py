@@ -49,7 +49,7 @@ def reflect_and_learn(
     context: str = "",
     module_override: str | None = None,
     topic_override: str | None = None,
-    auto_apply: bool = True,
+    auto_apply: bool = False,
 ) -> dict[str, Any]:
     """執行即時反思並沉澱為心智模型。
     若未配置 LLM，則按默認規約降級為本地純文本紅線。
@@ -91,17 +91,16 @@ def reflect_and_learn(
             is_active=True,
         )
     else:
-        # 作为待审记录落盘，不直接进入常驻前置拦截
-        model_id = store.add_mental_model(
-            module=module,
-            topic=topic,
-            principle=principle,
-            rationale=rationale,
-            is_active=False,
-        )
+        # 自动沉淀先进待审核队列，用户确认后才生效
+        from sylva.governance import enqueue_review
+        model_id = enqueue_review(store, "mental",
+                                  {"module": module, "topic": topic,
+                                   "principle": principle, "rationale": rationale},
+                                  source="reflexion")
 
     return {
         "success": True,
+        "pending_review": not auto_apply,
         "id": model_id,
         "module": module,
         "topic": topic,

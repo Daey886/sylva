@@ -10,7 +10,8 @@ import json
 from typing import Any
 
 from sylva.core import SylvaStore
-from sylva.llm import SYLVA_PERSONA, complete, llm_available
+from sylva.governance import audit, enqueue_review, job_finish, job_start
+from sylva.llm import SYLVA_PERSONA, complete_with_status, llm_available
 
 _SLEEP_PROMPT = """以下是一組低頻情景記憶碎片，請分析並歸納：
 1. 提取 1-3 條穩定的語義記憶（客觀事實）。
@@ -47,71 +48,56 @@ def _parse_json_dict(raw: str) -> dict | list:
     return data if isinstance(data, (dict, list)) else {}
 
 
-def sleep_consolidate(store: SylvaStore, limit: int = 50) -> dict[str, int]:
-    """掃描碎片 → LLM 昇華 → 寫入 fact 年輪 → 標記歸檔。未配置 LLM 返回零統計。"""
-    if not llm_available():
-        return {"fragments": 0, "sublimated": 0, "consolidated": 0}
-
+def sleep_consolidate(store: SylvaStore, limit: int = 50) -> dict:
+    """睡眠整理：结果进待审核，不直接生效/归档；失败明确记录 job 并返回 status=failed。"""
+    job_id = job_start(store, "sleep")
     fragments = store.get_low_frequency_rings(limit=limit)
+    base = {"fragments": len(fragments), "sublimated": 0, "consolidated": 0,
+            "mentals": 0, "queued": 0, "job_id": job_id}
+    if not llm_available():
+        result = {**base, "status": "failed", "error": "未配置 LLM API Key"}
+        job_finish(store, job_id, "failed", result)
+        return result
     if not fragments:
-        return {"fragments": 0, "sublimated": 0, "consolidated": 0}
-
+        result = {**base, "status": "ok", "error": ""}
+        job_finish(store, job_id, "ok", result)
+        return result
     fragment_lines = "\n".join(f"- {f['content']}" for f in fragments)
-    raw = complete(
-        [
-            {
-                "role": "system",
-                "content": SYLVA_PERSONA + "此刻你作為夜間沉睡者，讓白天的瑣碎記憶沉澱昇華為新的年輪。只輸出 JSON 陣列。",
-            },
-            {"role": "user", "content": _SLEEP_PROMPT.format(fragments=fragment_lines)},
-        ],
-        temperature=0.4,
-        max_tokens=1024,
-    )
-    if not raw:
-        return {"fragments": len(fragments), "sublimated": 0, "consolidated": 0, "mentals": 0}
-
+    raw, error = complete_with_status(
+        [{"role": "system", "content": SYLVA_PERSONA + "此刻你作为夜间沉睡者。只输出 JSON。"},
+         {"role": "user", "content": _SLEEP_PROMPT.format(fragments=fragment_lines)}],
+        temperature=0.4, max_tokens=1024)
+    if error or not raw:
+        result = {**base, "status": "failed", "error": error or "LLM 返回为空"}
+        job_finish(store, job_id, "failed", result)
+        audit(store, "sleep_failed", "job", job_id, result["error"])
+        return result
     data = _parse_json_dict(raw)
-    facts: list[Any] = []
-    mentals: list[Any] = []
-    if isinstance(data, list):
-        facts = data
-    elif isinstance(data, dict):
-        facts = data.get("facts", [])
-        mentals = data.get("mentals", [])
-
-    sublimated = 0
+    if not data:
+        result = {**base, "status": "failed", "error": "LLM 输出无法解析为 JSON"}
+        job_finish(store, job_id, "failed", result)
+        return result
+    facts = data if isinstance(data, list) else data.get("facts", [])
+    mentals = [] if isinstance(data, list) else data.get("mentals", [])
+    queued = 0
     for item in facts:
         content = str(item.get("content", "")).strip() if isinstance(item, dict) else ""
-        if not content:
-            continue
-        ring_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        if store.add_ring(
-            ring_type="fact",
-            content=content,
-            ring_hash=ring_hash,
-            importance=1.0,
-        ):
-            sublimated += 1
-
-    mental_created = 0
+        if content and enqueue_review(store, "fact", {"content": content, "ring_type": "fact"},
+                                      source="sleep") is not None:
+            queued += 1
     for m in mentals:
-        if isinstance(m, dict) and m.get("module") and m.get("principle"):
+        if isinstance(m, dict) and m.get("principle"):
             mod = str(m.get("module", "preference")).lower()
             if mod not in ("preference", "redline", "goal", "boundary"):
                 mod = "preference"
-            store.add_mental_model(
-                module=mod,
-                topic=str(m.get("topic", "general")),
-                principle=str(m["principle"]).strip(),
-                rationale=str(m.get("rationale", "")).strip(),
-            )
-            mental_created += 1
-
-    consolidated = store.mark_consolidated([f["id"] for f in fragments])
-    return {
-        "fragments": len(fragments),
-        "sublimated": sublimated,
-        "consolidated": consolidated,
-        "mentals": mental_created,
-    }
+            if enqueue_review(store, "mental",
+                              {"module": mod, "topic": str(m.get("topic", "general")),
+                               "principle": str(m["principle"]).strip(),
+                               "rationale": str(m.get("rationale", ""))},
+                              source="sleep") is not None:
+                queued += 1
+    # 不标记 consolidated、不直接生效：等用户在待审核中确认
+    result = {**base, "status": "ok", "error": "", "queued": queued}
+    job_finish(store, job_id, "ok", result)
+    audit(store, "sleep_queued", "job", job_id, f"queued={queued}")
+    return result

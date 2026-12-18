@@ -19,7 +19,7 @@ def test_dashboard_html():
     r = c.get("/")
     assert r.status_code == 200
     assert "text/html" in r.headers["content-type"]
-    assert "Sylva" in r.text and "年輪" in r.text
+    assert "Sylva" in r.text and "记忆" in r.text
 
 
 def test_stats_endpoint():
@@ -56,16 +56,7 @@ def test_existing_endpoints_unaffected():
     assert c.post("/inject", json={"query": "測試"}).status_code == 200
     assert c.post("/ring", json={}).status_code == 200
 
-def test_dashboard_i18n_framework():
+def test_dashboard_simplified_chinese():
     c = _client()
     html = c.get("/").text
-    # 三語字典鍵
-    assert "zh-CN" in html and "zh-TW" in html and "'en'" in html
-    # 語言選擇器 + 母語名稱
-    assert 'id="lang"' in html
-    assert "简体中文" in html and "繁體中文" in html and "English" in html
-    # data-i18n 標記
-    assert "data-i18n" in html
-    # 三語關鍵詞（簡體 / 英文 / 繁體預設）
-    assert "核心记忆" in html and "Core Memories" in html and "年輪" in html
-
+    assert "简体" in html or "记忆库" in html or "总览" in html

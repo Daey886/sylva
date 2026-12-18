@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import os
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -28,7 +31,10 @@ from starlette.responses import JSONResponse
 from sylva.consolidate import sleep_consolidate
 from sylva.core import SylvaStore
 from sylva.dashboard import mount_dashboard
-from sylva.llm import llm_available
+from sylva import core_memory as cmem
+from sylva import governance as gov
+from sylva.core import get_connection
+from sylva.llm import llm_available, llm_health
 from sylva.primitives import SylvaKernel
 from sylva.relations import ingest_relations
 
@@ -43,7 +49,7 @@ def _extract_token(request: Request) -> str:
     key = request.headers.get("x-api-key", "")
     if key:
         return key.strip()
-    return request.query_params.get("key", "").strip()
+    return ""  # 不再接受 URL ?key=，避免进入历史/日志
 
 
 class _AuthMiddleware(BaseHTTPMiddleware):
@@ -57,16 +63,28 @@ class _AuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         # /health 健康檢查與 / 看板 HTML 頁面免密（HTML 本身無數據，數據在唯讀端點）
-        if request.url.path in ("/health", "/"):
-            return await call_next(request)
+        if request.url.path in ("/health", "/", "/api/v2/auth/login") or request.url.path.startswith("/static/"):
+            resp = await call_next(request)
+            resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+            resp.headers.setdefault("X-Frame-Options", "DENY")
+            resp.headers.setdefault("Referrer-Policy", "no-referrer")
+            return resp
 
         token = os.environ.get("SYLVA_AUTH_TOKEN", "")
         if not token:
             return await call_next(request)
 
         provided = _extract_token(request)
-        if provided and hmac.compare_digest(provided, token):
-            return await call_next(request)
+        cookie = request.cookies.get("sylva_session", "")
+        expected = hmac.new(token.encode(), b"sylva-session-v2", hashlib.sha256).hexdigest()
+        if (provided and hmac.compare_digest(provided, token)) or (
+                cookie and hmac.compare_digest(cookie, expected)):
+            resp = await call_next(request)
+            resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+            resp.headers.setdefault("X-Frame-Options", "DENY")
+            resp.headers.setdefault("Referrer-Policy", "no-referrer")
+            resp.headers.setdefault("Cache-Control", "no-store")
+            return resp
 
         return JSONResponse(
             status_code=401,
@@ -122,7 +140,7 @@ class ReflectRequest(BaseModel):
     context: str = ""
     module: str | None = None
     topic: str | None = None
-    auto_apply: bool = True
+    auto_apply: bool = False  # 自动沉淀默认先审核
 
 
 class SettingsRequest(BaseModel):
@@ -140,6 +158,34 @@ def _mask_key(key: str) -> str:
     return f"{key[:4]}{'*' * 12}{key[-4:]}"
 
 
+class LoginRequest(BaseModel):
+    token: str = ""
+
+class MemoryCreate(BaseModel):
+    content: str = Field(min_length=1)
+    ring_type: str = "fact"
+    importance: float = Field(default=1.0, ge=0.0, le=1.0)
+
+class MemoryUpdate(BaseModel):
+    content: str | None = None
+    ring_type: str | None = None
+    importance: float | None = Field(default=None, ge=0.0, le=1.0)
+
+class MergeRequest(BaseModel):
+    ids: list[int]
+    content: str = Field(min_length=1)
+
+class BatchRequest(BaseModel):
+    ids: list[int]
+    action: str
+
+class CorePut(BaseModel):
+    content: str
+
+class ReviewResolve(BaseModel):
+    payload: dict | None = None
+
+
 def create_app(db_path: Path | None = None) -> FastAPI:
     """构造一个绑定到指定数据库的 Sylva API 实例。"""
     kernel = SylvaKernel(SylvaStore(db_path) if db_path else None)
@@ -152,7 +198,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     @app.get("/health")
     def health() -> dict:
-        return {"status": "ok", "service": "sylva", "db": str(kernel.store.db_path)}
+        return {"status": "ok", "service": "sylva"}
 
     @app.post("/inject")
     def inject(req: InjectRequest) -> dict:
@@ -198,7 +244,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             "llm_model": store.get_setting("llm_model", ""),
             "api_key_masked": _mask_key(key),
             "has_key": bool(key),
-            "llm_available": llm_available(),
+            "llm_available": llm_available(), "llm_configured": llm_available(),
+            "llm_status": "configured_unverified" if llm_available() else "not_configured",
         }
 
     @app.post("/settings")
@@ -211,7 +258,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             store.set_setting("llm_model", req.llm_model.strip())
         if req.api_key:
             store.set_setting("llm_api_key", req.api_key.strip())
-        return {"ok": True, "llm_available": llm_available()}
+        return {"ok": True, "llm_configured": llm_available(), "llm_status": "configured_unverified"}
 
     @app.get("/relations")
     def list_relations(include_invalid: bool = False) -> dict:
@@ -296,6 +343,281 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         if not res.get("success"):
             raise HTTPException(status_code=400, detail=res.get("error", "Reflexion failed"))
         return res
+
+
+    # ---------------- v2 治理 API ----------------
+    @app.post("/api/v2/auth/login")
+    def auth_login(req: LoginRequest):
+        token = os.environ.get("SYLVA_AUTH_TOKEN", "").strip()
+        if token and not hmac.compare_digest(req.token.strip(), token):
+            raise HTTPException(status_code=401, detail="令牌不正确")
+        resp = JSONResponse({"ok": True, "auth_required": bool(token)})
+        if token:
+            val = hmac.new(token.encode(), b"sylva-session-v2", hashlib.sha256).hexdigest()
+            resp.set_cookie("sylva_session", val, httponly=True, samesite="strict",
+                            max_age=30 * 86400, path="/")  # LAN http 无 Secure，勿公网暴露
+        return resp
+
+    @app.get("/api/v2/auth/me")
+    def auth_me():
+        return {"ok": True, "auth_required": bool(os.environ.get("SYLVA_AUTH_TOKEN", "").strip())}
+
+    @app.post("/api/v2/auth/logout")
+    def auth_logout():
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie("sylva_session", path="/")
+        return resp
+
+    @app.get("/api/v2/overview")
+    def v2_overview():
+        return gov.overview(kernel.store)
+
+    @app.get("/api/v2/memories")
+    def v2_memories(query: str = "", type: str = "", status: str = "active",
+                    limit: int = 50, offset: int = 0, sort: str = "recent"):
+        return gov.list_memories(kernel.store, query, type, status, limit, offset, sort)
+
+    @app.post("/api/v2/memories")
+    def v2_memory_create(req: MemoryCreate):
+        if req.ring_type not in RING_TYPES:
+            raise HTTPException(422, "ring_type 不合法")
+        written = kernel.ingest(req.content, req.ring_type, req.importance)
+        gov.audit(kernel.store, "memory_create", "ring", "", req.ring_type)
+        return {"ok": True, "written": written}
+
+    @app.get("/api/v2/memories/{mid}")
+    def v2_memory_get(mid: int):
+        m = gov.get_memory(kernel.store, mid)
+        if not m:
+            raise HTTPException(404, "记忆不存在")
+        return m
+
+    @app.patch("/api/v2/memories/{mid}")
+    def v2_memory_patch(mid: int, req: MemoryUpdate):
+        if not gov.update_memory(kernel.store, mid, req.content, req.ring_type, req.importance):
+            raise HTTPException(409, "更新失败（不存在或与已有记忆重复）")
+        return gov.get_memory(kernel.store, mid)
+
+    @app.post("/api/v2/memories/{mid}/archive")
+    def v2_archive(mid: int):
+        return {"ok": gov.set_memory_status(kernel.store, mid, "archived")}
+
+    @app.post("/api/v2/memories/{mid}/trash")
+    def v2_trash(mid: int):
+        return {"ok": gov.set_memory_status(kernel.store, mid, "trash")}
+
+    @app.post("/api/v2/memories/{mid}/restore")
+    def v2_restore(mid: int):
+        return {"ok": gov.set_memory_status(kernel.store, mid, "active")}
+
+    @app.post("/api/v2/memories/merge")
+    def v2_merge(req: MergeRequest):
+        r = gov.merge_memories(kernel.store, req.ids, req.content)
+        if not r.get("ok"):
+            raise HTTPException(400, r.get("error", "合并失败"))
+        return r
+
+    @app.get("/api/v2/memories/{mid}/similar")
+    def v2_similar(mid: int, limit: int = 5):
+        return {"items": gov.similar_memories(kernel.store, mid, limit)}
+
+    @app.post("/api/v2/memories/batch")
+    def v2_batch(req: BatchRequest):
+        mapping = {"archive": "archived", "trash": "trash", "restore": "active"}
+        if req.action not in mapping:
+            raise HTTPException(422, "action 必须是 archive/trash/restore")
+        n = sum(1 for i in req.ids if gov.set_memory_status(kernel.store, i, mapping[req.action]))
+        return {"ok": True, "updated": n}
+
+    @app.get("/api/v2/core")
+    def v2_core_list():
+        with get_connection(kernel.store.db_path) as conn:
+            rows = conn.execute("SELECT key,content,updated_at FROM core_memory ORDER BY key").fetchall()
+        return {"items": [dict(r) for r in rows]}
+
+    @app.put("/api/v2/core/{key}")
+    def v2_core_put(key: str, req: CorePut):
+        kernel.store.set_core(key, req.content)
+        gov.audit(kernel.store, "core_update", "core", key)
+        return {"ok": True, "key": key}
+
+    @app.delete("/api/v2/core/{key}")
+    def v2_core_delete(key: str):
+        with get_connection(kernel.store.db_path) as conn:
+            cur = conn.execute("DELETE FROM core_memory WHERE key=?", (key,))
+        gov.audit(kernel.store, "core_delete", "core", key)
+        return {"ok": cur.rowcount > 0}
+
+    @app.get("/api/v2/mental")
+    def v2_mental_list():
+        return {"items": kernel.store.list_mental_models(only_active=False)}
+
+    @app.post("/api/v2/mental")
+    def v2_mental_create(req: MentalModelCreateRequest):
+        mid = kernel.store.add_mental_model(req.module, req.topic, req.principle,
+                                            req.rationale, req.is_active)
+        gov.audit(kernel.store, "mental_create", "mental", mid)
+        return {"ok": True, "id": mid}
+
+    @app.patch("/api/v2/mental/{mid}")
+    def v2_mental_patch(mid: int, req: MentalModelUpdateRequest):
+        ok = kernel.store.update_mental_model(mid, req.principle, req.rationale, req.is_active)
+        if not ok:
+            raise HTTPException(404, "心智条目不存在或未变更")
+        gov.audit(kernel.store, "mental_update", "mental", mid)
+        return {"ok": True, "id": mid}
+
+    @app.delete("/api/v2/mental/{mid}")
+    def v2_mental_delete(mid: int):
+        # 删除先进停用（可恢复），不物理删除
+        ok = kernel.store.update_mental_model(mid, is_active=False)
+        gov.audit(kernel.store, "mental_disable", "mental", mid)
+        return {"ok": ok, "disabled": True}
+
+    @app.get("/api/v2/review")
+    def v2_review(status: str = "pending"):
+        return {"items": gov.list_review(kernel.store, status)}
+
+    @app.post("/api/v2/review/{rid}/accept")
+    def v2_review_accept(rid: int, req: ReviewResolve):
+        r = gov.resolve_review(kernel.store, rid, True, req.payload)
+        if not r.get("ok"):
+            raise HTTPException(400, r.get("error", "审核失败"))
+        return r
+
+    @app.post("/api/v2/review/{rid}/reject")
+    def v2_review_reject(rid: int):
+        r = gov.resolve_review(kernel.store, rid, False)
+        if not r.get("ok"):
+            raise HTTPException(400, r.get("error", "审核失败"))
+        return r
+
+    @app.post("/api/v2/recall/preview")
+    def v2_recall(req: InjectRequest):
+        return kernel.inject(req.query, req.session_id, req.max_chars, req.recall_limit)
+
+    @app.get("/api/v2/relations/entities")
+    def v2_entities(query: str = "", limit: int = 50, offset: int = 0):
+        limit = max(1, min(limit, 200))
+        with get_connection(kernel.store.db_path) as conn:
+            rows = conn.execute(
+                "SELECT entity, SUM(n) degree FROM ("
+                " SELECT subject entity, COUNT(*) n FROM entity_relations WHERE invalid_at IS NULL GROUP BY subject"
+                " UNION ALL SELECT object, COUNT(*) FROM entity_relations WHERE invalid_at IS NULL GROUP BY object)"
+                " WHERE entity LIKE ? GROUP BY entity ORDER BY degree DESC LIMIT ? OFFSET ?",
+                (f"%{query}%", limit, max(0, offset))).fetchall()
+            total = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT subject e FROM entity_relations WHERE invalid_at IS NULL"
+                " UNION SELECT object FROM entity_relations WHERE invalid_at IS NULL) WHERE e LIKE ?",
+                (f"%{query}%",)).fetchone()[0]
+        return {"items": [dict(r) for r in rows], "total": total}
+
+    @app.get("/api/v2/relations")
+    def v2_relations(entity: str = "", depth: int = 1, limit: int = 100, offset: int = 0,
+                     include_invalid: bool = False):
+        limit = max(1, min(limit, 500))
+        with get_connection(kernel.store.db_path) as conn:
+            if entity:
+                hops = kernel.store.query_relations(entity, max_depth=2 if depth >= 2 else 1)
+                keys = {(h["subject"], h["predicate"], h["object"]) for h in hops}
+                rows = conn.execute(
+                    "SELECT * FROM entity_relations WHERE subject=? OR object=? ORDER BY created_at DESC",
+                    (entity, entity)).fetchall()
+                items = [dict(r) for r in rows]
+                if depth >= 2:
+                    seen = {i["id"] for i in items}
+                    for h in hops:
+                        if (h["subject"], h["predicate"], h["object"]) in keys:
+                            for r in conn.execute(
+                                    "SELECT * FROM entity_relations WHERE subject=? AND predicate=? AND object=?",
+                                    (h["subject"], h["predicate"], h["object"])).fetchall():
+                                if r["id"] not in seen:
+                                    items.append(dict(r)); seen.add(r["id"])
+                if not include_invalid:
+                    items = [i for i in items if not i.get("invalid_at")]
+                return {"items": items[offset:offset + limit], "total": len(items)}
+            clause = "" if include_invalid else "WHERE invalid_at IS NULL"
+            total = conn.execute(f"SELECT COUNT(*) FROM entity_relations {clause}").fetchone()[0]
+            rows = conn.execute(
+                f"SELECT * FROM entity_relations {clause} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (limit, max(0, offset))).fetchall()
+        return {"items": [dict(r) for r in rows], "total": total}
+
+    @app.get("/api/v2/system")
+    def v2_system():
+        with get_connection(kernel.store.db_path) as conn:
+            jobs = [dict(r) for r in conn.execute(
+                "SELECT * FROM jobs ORDER BY started_at DESC LIMIT 20")]
+            audit_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 50")]
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        store = kernel.store
+        return {"health": {"status": "ok", "db_integrity": integrity,
+                           "db_bytes": store.db_path.stat().st_size},
+                "jobs": jobs, "audit": audit_rows,
+                "settings": {"llm_base_url": store.get_setting("llm_base_url", ""),
+                             "llm_model": store.get_setting("llm_model", ""),
+                             "has_key": bool(store.get_setting("llm_api_key", "")),
+                             "llm_configured": llm_available()},
+                "counts": gov.overview(store)["counts"]}
+
+    @app.post("/api/v2/system/backup")
+    def v2_backup():
+        return gov.backup_db(kernel.store)
+
+    @app.get("/api/v2/export")
+    def v2_export():
+        data = gov.export_data(kernel.store)
+        return JSONResponse(data, headers={
+            "Content-Disposition": "attachment; filename=sylva-export.json"})
+
+    @app.post("/api/v2/system/llm-test")
+    def v2_llm_test():
+        return llm_health()
+
+    @app.post("/api/v2/system/sleep")
+    def v2_sleep():
+        return sleep_consolidate(kernel.store)
+
+
+    @app.get("/api/v2/hermes-memory")
+    def v2_hermes_memory():
+        return {"scan": cmem.scan(), "previews": cmem.list_previews(kernel.store)}
+
+    @app.post("/api/v2/hermes-memory/preview")
+    def v2_hermes_memory_preview():
+        r = cmem.generate_preview(kernel.store)
+        if not r.get("ok"):
+            raise HTTPException(502, r.get("error", "生成预览失败"))
+        return r
+
+    @app.get("/api/v2/hermes-memory/preview/{pid}")
+    def v2_hermes_memory_get(pid: int):
+        r = cmem.get_preview(kernel.store, pid)
+        if not r:
+            raise HTTPException(404, "预览不存在")
+        return r
+
+    @app.post("/api/v2/hermes-memory/preview/{pid}/reject")
+    def v2_hermes_memory_reject(pid: int):
+        r = cmem.reject_preview(kernel.store, pid)
+        if not r.get("ok"):
+            raise HTTPException(400, r.get("error", "拒绝失败"))
+        return r
+
+    @app.post("/api/v2/hermes-memory/preview/{pid}/apply")
+    def v2_hermes_memory_apply(pid: int):
+        r = cmem.apply_preview(kernel.store, pid)
+        if not r.get("ok"):
+            raise HTTPException(400, r.get("error", "应用失败"))
+        return r
+
+    @app.post("/api/v2/hermes-memory/preview/{pid}/rollback")
+    def v2_hermes_memory_rollback(pid: int):
+        r = cmem.rollback_preview(kernel.store, pid)
+        if not r.get("ok"):
+            raise HTTPException(400, r.get("error", "回滚失败"))
+        return r
 
     app.add_middleware(_AuthMiddleware)
 
